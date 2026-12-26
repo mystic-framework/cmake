@@ -79,53 +79,79 @@ function(_mystic_sanitize_path OUT_VAR PATH)
   set(${OUT_VAR} "${_SANITIZED}" PARENT_SCOPE)
 endfunction()
 
-# Creates format target
-function(_mystic_create_format_target TARGET_NAME FORMAT_ARGS)
-  separate_arguments(FORMAT_ARGS_LIST NATIVE_COMMAND "${FORMAT_ARGS}")
+# Collects a target's files as absolute paths.
+#   OUT_UNITS:   Sources and modules (files clang-tidy can be run on).
+#   OUT_HEADERS: Headers from header file sets and from SOURCES.
+function(_mystic_collect_files TARGET_NAME OUT_UNITS OUT_HEADERS)
+  set(UNITS "")
+  set(HEADERS "")
+  get_target_property(TARGET_DIR ${TARGET_NAME} SOURCE_DIR)
 
-  # All files: Sources, headers, and modules.
-  set(ALL_FILES "")
-
-  # Source files
   get_target_property(SRC_FILES ${TARGET_NAME} SOURCES)
   if(SRC_FILES)
-    list(APPEND ALL_FILES "${SRC_FILES}")
+    foreach(FILE IN LISTS SRC_FILES)
+      if(FILE MATCHES "\\.(h|hh|hpp|hxx|h\\+\\+|inl|ipp|tpp)$")
+        list(APPEND HEADERS "${FILE}")
+      elseif(FILE MATCHES "\\.(c|cc|cpp|cxx|c\\+\\+|cppm|ccm|cxxm|c\\+\\+m|ixx)$")
+        list(APPEND UNITS "${FILE}")
+      endif()
+    endforeach()
   endif()
 
-  # Header file and modules file sets
+  # Only the list of set names has an INTERFACE_ variant. The files of any set,
+  # whatever its visibility, are in <TYPE>_SET_<name>.
   foreach(SET_TYPE HEADER CXX_MODULE)
-    foreach(PROP_PREFIX "" "INTERFACE_")
-      get_target_property(SETS ${TARGET_NAME} ${PROP_PREFIX}${SET_TYPE}_SETS)
+    set(SET_NAMES "")
+    foreach(PROP ${SET_TYPE}_SETS INTERFACE_${SET_TYPE}_SETS)
+      get_target_property(SETS ${TARGET_NAME} ${PROP})
       if(SETS)
-        foreach(SET_NAME IN LISTS SETS)
-          get_target_property(SET_FILES ${TARGET_NAME} ${PROP_PREFIX}${SET_TYPE}_SET_${SET_NAME})
-          if(SET_FILES)
-            list(APPEND ALL_FILES "${SET_FILES}")
-          endif()
-        endforeach()
+        list(APPEND SET_NAMES ${SETS})
+      endif()
+    endforeach()
+    list(REMOVE_DUPLICATES SET_NAMES)
+
+    foreach(SET_NAME IN LISTS SET_NAMES)
+      get_target_property(SET_FILES ${TARGET_NAME} ${SET_TYPE}_SET_${SET_NAME})
+      if(NOT SET_FILES)
+        continue()
+      endif()
+      if(SET_TYPE STREQUAL "HEADER")
+        list(APPEND HEADERS ${SET_FILES})
+      else()
+        list(APPEND UNITS ${SET_FILES})
       endif()
     endforeach()
   endforeach()
 
+  # Filter generator expressions, make absolute, and deduplicate
+  foreach(LIST_NAME UNITS HEADERS)
+    list(FILTER ${LIST_NAME} EXCLUDE REGEX "\\$<")
+    set(ABS_LIST "")
+    foreach(FILE IN LISTS ${LIST_NAME})
+      cmake_path(ABSOLUTE_PATH FILE BASE_DIRECTORY "${TARGET_DIR}" NORMALIZE)
+      list(APPEND ABS_LIST "${FILE}")
+    endforeach()
+    list(REMOVE_DUPLICATES ABS_LIST)
+    set(${LIST_NAME} "${ABS_LIST}")
+  endforeach()
+
+  set(${OUT_UNITS} "${UNITS}" PARENT_SCOPE)
+  set(${OUT_HEADERS} "${HEADERS}" PARENT_SCOPE)
+endfunction()
+
+# Creates format target
+function(_mystic_create_format_target TARGET_NAME FORMAT_ARGS)
+  separate_arguments(FORMAT_ARGS_LIST NATIVE_COMMAND "${FORMAT_ARGS}")
+
+  # All files: Sources, modules, and headers.
+  _mystic_collect_files(${TARGET_NAME} UNIT_FILES HEADER_FILES)
+  set(ABS_FILES ${UNIT_FILES} ${HEADER_FILES})
+
   # If no files found, warn and return
-  if(NOT ALL_FILES)
+  if(NOT ABS_FILES)
     mystic_message(WARNING "No source, header, or module files found for target: ${TARGET_NAME}. Skipping format target creation.")
     return()
   endif()
-
-  # Filter generator expressions
-  list(FILTER ALL_FILES EXCLUDE REGEX "\\$<")
-
-  # Convert to absolute paths
-  set(ABS_FILES "")
-  get_target_property(TARGET_DIR ${TARGET_NAME} SOURCE_DIR)
-  foreach(FILE IN LISTS ALL_FILES)
-    cmake_path(ABSOLUTE_PATH FILE BASE_DIRECTORY "${TARGET_DIR}" NORMALIZE)
-    list(APPEND ABS_FILES "${FILE}")
-  endforeach()
-
-  # Deduplicate the list of files
-  list(REMOVE_DUPLICATES ABS_FILES)
 
   # Add a custom target for formatting the specific target
   add_custom_target("format_${TARGET_NAME}"
@@ -147,29 +173,19 @@ endfunction()
 function(_mystic_create_lint_target TARGET_NAME TIDY_ARGS)
   separate_arguments(TIDY_ARGS_LIST NATIVE_COMMAND "${TIDY_ARGS}")
 
-  # Get source files
-  get_target_property(SRC_FILES ${TARGET_NAME} SOURCES)
+  # Sources and modules are linted. Headers are checked through the files that include them.
+  _mystic_collect_files(${TARGET_NAME} ABS_FILES HEADER_FILES)
 
-  # If no source files found, warn and return
-  if(NOT SRC_FILES)
-    mystic_message(WARNING "No source files found for target: ${TARGET_NAME}. Skipping lint target creation.")
+  # If nothing to lint, warn and return
+  if(NOT ABS_FILES)
+    mystic_message(WARNING "No source or module files found for target: ${TARGET_NAME}. Skipping lint target creation.")
     return()
   endif()
 
-  # Filter out generator expressions
-  list(FILTER SRC_FILES EXCLUDE REGEX "\\$<")
-
-  # Deduplicate the list of files
-  list(REMOVE_DUPLICATES SRC_FILES)
-
-  # Convert to absolute paths
-  set(ABS_FILES "")
-  set(REL_FILES "")
   get_target_property(TARGET_DIR ${TARGET_NAME} SOURCE_DIR)
-  foreach(FILE IN LISTS SRC_FILES)
-    cmake_path(ABSOLUTE_PATH FILE BASE_DIRECTORY "${TARGET_DIR}" NORMALIZE OUTPUT_VARIABLE ABS_FILE)
+  set(REL_FILES "")
+  foreach(ABS_FILE IN LISTS ABS_FILES)
     file(RELATIVE_PATH REL_FILE "${TARGET_DIR}" "${ABS_FILE}")
-    list(APPEND ABS_FILES "${ABS_FILE}")
     list(APPEND REL_FILES "${REL_FILE}")
   endforeach()
 
@@ -296,9 +312,10 @@ function(_mystic_create_lint_target TARGET_NAME TIDY_ARGS)
         # It depends on:
         # ABS_FILE: The file itself.
         # TIDY_DEPS_CMAKE: The CMake file laying out dependencies
+        # HEADER_FILES: Any header of this target changing re-lints the file.
         # EXTRA_DEPS: If any dependency of this file changes it should propagate.
         # TARGET_NAME: The target itself (so, its BMIs are built correctly).
-        DEPENDS ${ABS_FILE} ${TIDY_DEPS_CMAKE} ${EXTRA_DEPS} ${TARGET_NAME}
+        DEPENDS ${ABS_FILE} ${TIDY_DEPS_CMAKE} ${HEADER_FILES} ${EXTRA_DEPS} ${TARGET_NAME}
         COMMENT "Running clang-tidy on ${ABS_FILE} for target: ${TARGET_NAME}"
         VERBATIM
       )
